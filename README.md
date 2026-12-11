@@ -72,6 +72,17 @@
 2. Run the installer (Click **Yes** when Windows UAC prompts for admin).
 3. Open your browser (Chrome / Edge / Brave). The extension is automatically registered and ready.
 
+### Windows security
+
+Older releases are unsigned and may be blocked by Windows Smart App Control. Do
+not disable Smart App Control or other Windows protections to run them; it has
+no per-app allowlist. Keep protection enabled and wait for a signed release.
+Before installing, check the file's **Properties → Digital Signatures** and
+confirm Windows reports a valid signature. If Windows reports a malware
+detection rather than an unsigned-app block, do not run the file; review
+Windows Security's Protection history and submit a suspected false positive to
+Microsoft.
+
 | Component | Automated Installation Details |
 |---|---|
 | **Program Files** | Installed to `C:\Program Files\FDM` |
@@ -206,8 +217,10 @@ fdm hash "D:\Downloads\largefile.iso"
 | `-H, --header <K: V>` | Custom HTTP request header (repeatable) | `None` |
 
 
-Note: This build isn't code-signed yet, so Windows will show "Publisher: Unknown."
-Click More info → Run anyway. Verify the download with the [VirusTotal scan](https://www.virustotal.com/gui/file/c56f2f3bf2cb578db5e0cd9ac1325dde6774852c26b2e302945234381f08e605/details).
+Local builds are unsigned unless you sign them with a trusted code-signing
+certificate. Self-signed certificates are for local development only and do not
+establish trust on other computers. Windows Smart App Control may still require
+reputation to develop even for signed software.
 
 ---
 

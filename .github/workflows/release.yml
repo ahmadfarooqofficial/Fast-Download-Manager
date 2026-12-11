@@ -11,10 +11,13 @@
 # reports one version and is named after another. Release notes come from
 # docs/releases/v<version>.md, so write those before running this.
 #
-# What it reuses: scripts/build-installer.ps1 does the actual work, exactly as it
-# does on a developer machine, so a release built here is the same installer a
-# maintainer would build by hand -- minus code signing, which needs a certificate
-# nobody should put in CI.
+# The release is signed with a trusted code-signing certificate imported from
+# the protected WINDOWS_SIGNING_PFX_BASE64 and WINDOWS_SIGNING_PFX_PASSWORD
+# repository secrets. The private key is imported only on this ephemeral runner;
+# if either secret is missing or signing fails, the release is not published.
+# The PFX must be issued by a trusted code-signing CA and contain its private
+# key. Store its base64-encoded bytes and password as Actions secrets; never
+# commit the certificate or password.
 #
 # Optional secret: EXTENSION_PEM, the private key Chrome used to pack the
 # extension. With it, the bundled fdm.crx keeps the extension ID the installer
@@ -77,11 +80,58 @@ jobs:
         if: env.EXTENSION_PEM != ''
         run: Set-Content -Path extension.pem -Value $env:EXTENSION_PEM -NoNewline
 
+      - name: Import trusted code-signing certificate
+        id: signing
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_SIGNING_PFX_BASE64 -or -not $env:WINDOWS_SIGNING_PFX_PASSWORD) {
+            throw 'Configure WINDOWS_SIGNING_PFX_BASE64 and WINDOWS_SIGNING_PFX_PASSWORD repository secrets before publishing a release.'
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'fdm-signing.pfx'
+          $importedCerts = @()
+          try {
+            $pfxBytes = [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64)
+            [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+            $password = ConvertTo-SecureString $env:WINDOWS_SIGNING_PFX_PASSWORD -AsPlainText -Force
+            $importOptions = @{
+              FilePath = $pfxPath
+              CertStoreLocation = 'Cert:\CurrentUser\My'
+              Password = $password
+            }
+            $certs = Import-PfxCertificate @importOptions
+            $importedCerts = @($certs)
+            $now = Get-Date
+            $usable = @($certs | Where-Object {
+              $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now -and
+              ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.3')
+            })
+            if ($usable.Count -ne 1) {
+              throw "Expected one currently valid code-signing certificate with a private key; found $($usable.Count)."
+            }
+            "thumbprint=$($usable[0].Thumbprint)" >> $env:GITHUB_OUTPUT
+            Write-Host "Imported code-signing certificate: $($usable[0].Subject)"
+          } catch {
+            foreach ($cert in $importedCerts) {
+              Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
+            }
+            throw
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Fetch yt-dlp, Deno and FFmpeg
         run: pwsh -ExecutionPolicy Bypass -File scripts/get-tools.ps1
 
       - name: Build the installer
-        run: pwsh -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -Version ${{ steps.version.outputs.version }}
+        run: pwsh -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -Version ${{ steps.version.outputs.version }} -SignThumbprint ${{ steps.signing.outputs.thumbprint }}
+
+      - name: Remove imported signing certificate
+        if: always() && steps.signing.outputs.thumbprint != ''
+        run: |
+          Get-Item "Cert:\CurrentUser\My\${{ steps.signing.outputs.thumbprint }}" -ErrorAction SilentlyContinue |
+            Remove-Item -Force
 
       - name: Check the payload is complete
         run: |
