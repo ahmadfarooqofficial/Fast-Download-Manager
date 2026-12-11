@@ -74,14 +74,15 @@
 
 ### Windows security
 
-Older releases are unsigned and may be blocked by Windows Smart App Control. Do
-not disable Smart App Control or other Windows protections to run them; it has
-no per-app allowlist. Keep protection enabled and wait for a signed release.
-Before installing, check the file's **Properties → Digital Signatures** and
-confirm Windows reports a valid signature. If Windows reports a malware
-detection rather than an unsigned-app block, do not run the file; review
-Windows Security's Protection history and submit a suspected false positive to
-Microsoft.
+FDM's current Windows releases are unsigned because this open-source project
+does not currently have funding for a trusted signing certificate. Smart App
+Control may block them and does not provide a per-app allow option. Do not turn
+off Windows security protections or bypass a block. For the v0.1.19 installer,
+the release notes include GitHub's SHA-256 digest; comparing it with your
+download can verify the file matches the published asset, but cannot prove it
+is malware-free or make Windows trust it. If Windows reports a malware
+detection, do not run the file; review Windows Security's Protection history
+and submit a suspected false positive to Microsoft.
 
 | Component | Automated Installation Details |
 |---|---|
