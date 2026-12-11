@@ -11,13 +11,15 @@
 # reports one version and is named after another. Release notes come from
 # docs/releases/v<version>.md, so write those before running this.
 #
-# The release is signed with a trusted code-signing certificate imported from
-# the protected WINDOWS_SIGNING_PFX_BASE64 and WINDOWS_SIGNING_PFX_PASSWORD
-# repository secrets. The private key is imported only on this ephemeral runner;
-# if either secret is missing or signing fails, the release is not published.
-# The PFX must be issued by a trusted code-signing CA and contain its private
-# key. Store its base64-encoded bytes and password as Actions secrets; never
-# commit the certificate or password.
+# The release is signed through Azure Artifact Signing with GitHub OIDC. The
+# private key stays in the signing service; if signing is not configured or
+# fails, the release is not published. Configure the protected "release"
+# environment, its OIDC federated credential, and the Azure signing values
+# before publishing. The federated credential subject is
+# repo:ahmadfarooqofficial/Fast-Download-Manager:environment:release.
+# Required secrets: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID.
+# Required variables: AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, and
+# AZURE_SIGNING_PROFILE (configure a Public Trust code-signing profile).
 #
 # Optional secret: EXTENSION_PEM, the private key Chrome used to pack the
 # extension. With it, the bundled fdm.crx keeps the extension ID the installer
@@ -33,6 +35,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release
@@ -42,11 +45,10 @@ jobs:
   build:
     name: Build installer and publish
     runs-on: windows-latest
+    environment: release
     defaults:
       run:
         shell: pwsh
-    env:
-      EXTENSION_PEM: ${{ secrets.EXTENSION_PEM }}
     steps:
       - uses: actions/checkout@v4
 
@@ -77,61 +79,69 @@ jobs:
           }
 
       - name: Restore the extension signing key
-        if: env.EXTENSION_PEM != ''
-        run: Set-Content -Path extension.pem -Value $env:EXTENSION_PEM -NoNewline
-
-      - name: Import trusted code-signing certificate
-        id: signing
         env:
-          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
-          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          EXTENSION_PEM: ${{ secrets.EXTENSION_PEM }}
         run: |
-          if (-not $env:WINDOWS_SIGNING_PFX_BASE64 -or -not $env:WINDOWS_SIGNING_PFX_PASSWORD) {
-            throw 'Configure WINDOWS_SIGNING_PFX_BASE64 and WINDOWS_SIGNING_PFX_PASSWORD repository secrets before publishing a release.'
+          if ($env:EXTENSION_PEM) {
+            Set-Content -Path extension.pem -Value $env:EXTENSION_PEM -NoNewline
           }
-          $pfxPath = Join-Path $env:RUNNER_TEMP 'fdm-signing.pfx'
-          $importedCerts = @()
-          try {
-            $pfxBytes = [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64)
-            [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
-            $password = ConvertTo-SecureString $env:WINDOWS_SIGNING_PFX_PASSWORD -AsPlainText -Force
-            $importOptions = @{
-              FilePath = $pfxPath
-              CertStoreLocation = 'Cert:\CurrentUser\My'
-              Password = $password
-            }
-            $certs = Import-PfxCertificate @importOptions
-            $importedCerts = @($certs)
-            $now = Get-Date
-            $usable = @($certs | Where-Object {
-              $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now -and
-              ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.3')
-            })
-            if ($usable.Count -ne 1) {
-              throw "Expected one currently valid code-signing certificate with a private key; found $($usable.Count)."
-            }
-            "thumbprint=$($usable[0].Thumbprint)" >> $env:GITHUB_OUTPUT
-            Write-Host "Imported code-signing certificate: $($usable[0].Subject)"
-          } catch {
-            foreach ($cert in $importedCerts) {
-              Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
-            }
-            throw
-          } finally {
-            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
-          }
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign release binaries
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\target\release\fdm.exe
+            ${{ github.workspace }}\target\release\fdm-desktop.exe
+            ${{ github.workspace }}\target\release\fdm-host.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Fetch yt-dlp, Deno and FFmpeg
         run: pwsh -ExecutionPolicy Bypass -File scripts/get-tools.ps1
 
       - name: Build the installer
-        run: pwsh -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -Version ${{ steps.version.outputs.version }} -SignThumbprint ${{ steps.signing.outputs.thumbprint }}
+        run: pwsh -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -Version ${{ steps.version.outputs.version }} -SkipBuild
 
-      - name: Remove imported signing certificate
-        if: always() && steps.signing.outputs.thumbprint != ''
+      - name: Sign the installer
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\installer\output\FDM-Setup-${{ steps.version.outputs.version }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify release signatures
         run: |
-          Get-Item "Cert:\CurrentUser\My\${{ steps.signing.outputs.thumbprint }}" -ErrorAction SilentlyContinue |
-            Remove-Item -Force
+          $files = @(
+            'target\release\fdm.exe',
+            'target\release\fdm-desktop.exe',
+            'target\release\fdm-host.exe',
+            "installer\output\FDM-Setup-${{ steps.version.outputs.version }}.exe"
+          )
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid') {
+              throw "$file has no valid Authenticode signature (status: $($signature.Status))."
+            }
+            Write-Host "$file signed by $($signature.SignerCertificate.Subject)"
+          }
 
       - name: Check the payload is complete
         run: |
